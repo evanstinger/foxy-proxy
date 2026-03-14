@@ -1,0 +1,21 @@
+{
+  "name": "foxy-proxy",
+  "version": "1.0.0",
+  "description": "Agnostic HTTP proxy built with Nitro - forward requests with static IP",
+  "type": "module",
+  "scripts": {
+    "dev": "nitro dev",
+    "build": "nitro build",
+    "prepare": "nitro prepare",
+    "preview": "node .output/server/index.mjs"
+  },
+  "dependencies": {
+    "nitropack": "^2.9.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
