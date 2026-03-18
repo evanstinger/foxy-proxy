@@ -29,6 +29,7 @@ const HEADERS_TO_REMOVE = [
 ]
 
 const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
+const METHODS_WITH_BODY = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
 const HOP_BY_HOP_HEADERS = [
   'connection',
@@ -46,6 +47,7 @@ const HOP_BY_HOP_HEADERS = [
 export default defineEventHandler(async (event: H3Event) => {
   const config = useRuntimeConfig()
   const method = event.method?.toUpperCase() || ''
+  const requestStartedAt = Date.now()
 
   if (!ALLOWED_METHODS.has(method)) {
     throw createError({
@@ -91,6 +93,20 @@ export default defineEventHandler(async (event: H3Event) => {
 
   // Build the target URL
   const targetUrl = buildTargetUrl(event, targetBaseUrl)
+  const incomingHeaders = normalizeHeadersForLog(getRequestHeaders(event))
+  const query = getQuery(event)
+  const bodyText = await readRequestBodyText(event, method)
+  const bodyForLog = formatBodyForLog(bodyText)
+  const requestUrl = getRequestURL(event)
+
+  console.log('Proxy request received:', {
+    method,
+    path: requestUrl.pathname,
+    query,
+    headers: incomingHeaders,
+    body: bodyForLog,
+    targetUrl,
+  })
 
   // Prepare headers for the proxied request
   const headers = prepareHeaders(event)
@@ -101,14 +117,31 @@ export default defineEventHandler(async (event: H3Event) => {
     const response = await proxyRequest(event, targetUrl, {
       headers,
       fetchOptions: {
+        ...(bodyText !== undefined ? { body: bodyText } : {}),
         redirect: 'manual',
         signal: createTimeoutSignal(requestTimeoutMs),
       },
     })
 
+    console.log('Proxy request completed:', {
+      method,
+      path: requestUrl.pathname,
+      targetUrl,
+      durationMs: Date.now() - requestStartedAt,
+    })
+
     return response
   } catch (error: any) {
-    console.error('Proxy request failed:', error)
+    console.error('Proxy request failed:', {
+      method,
+      path: getRequestURL(event).pathname,
+      query,
+      headers: incomingHeaders,
+      body: bodyForLog,
+      targetUrl,
+      durationMs: Date.now() - requestStartedAt,
+      error,
+    })
 
     throw createError({
       statusCode: 502,
@@ -177,6 +210,46 @@ function prepareHeaders(event: H3Event): Record<string, string> {
 function getRequestPath(event: H3Event): string {
   const url = getRequestURL(event)
   return url.pathname + url.search
+}
+
+function normalizeHeadersForLog(
+  headers: Record<string, string | string[] | undefined>,
+): Record<string, string | string[]> {
+  const normalized: Record<string, string | string[]> = {}
+  for (const [key, value] of Object.entries(headers)) {
+    if (value === undefined) {
+      continue
+    }
+    normalized[key] = Array.isArray(value) ? value.map(v => String(v)) : String(value)
+  }
+  return normalized
+}
+
+async function readRequestBodyText(event: H3Event, method: string): Promise<string | undefined> {
+  if (!METHODS_WITH_BODY.has(method)) {
+    return undefined
+  }
+  const rawBody = await readRawBody(event)
+  if (rawBody === undefined || rawBody === null) {
+    return undefined
+  }
+  return String(rawBody)
+}
+
+function formatBodyForLog(bodyText: string | undefined): {
+  sizeBytes: number
+  content: string | null
+} {
+  if (!bodyText) {
+    return {
+      sizeBytes: 0,
+      content: null,
+    }
+  }
+  return {
+    sizeBytes: new TextEncoder().encode(bodyText).length,
+    content: bodyText,
+  }
 }
 
 function safeEqual(provided: string, expected: string): boolean {
