@@ -89,9 +89,11 @@ The following headers are automatically stripped before forwarding:
 - Proxy auth: `x-proxy-api-key`, `authorization`
 - Forwarded: `x-forwarded-for`, `x-forwarded-host`, `x-forwarded-proto`, `x-real-ip`
 
-### Added Headers
+### Forwarding Behavior
 
-- `x-forwarded-by: foxy-proxy`
+- Only application-level headers required for the upstream request are forwarded
+- Client/proxy lineage headers such as `x-forwarded-for`, `x-real-ip`, `forwarded`, `via`, and Cloudflare-specific IP headers are stripped
+- The upstream request is sent as a fresh server-to-server fetch from the Nitro host
 
 ## Health Check
 

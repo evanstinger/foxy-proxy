@@ -13,13 +13,23 @@ const HEADERS_TO_REMOVE = [
   'cf-request-id',
   'cf-worker',
   'cf-cache-status',
+  'cf-ew-via',
+  'cf-warp-tag-id',
+  'cdn-loop',
   // Proxy authentication
   'x-proxy-api-key',
   'authorization',
   // Other proxy headers we don't want to forward
+  'forwarded',
+  'via',
+  'true-client-ip',
+  'x-client-ip',
+  'x-original-forwarded-for',
   'x-forwarded-for',
   'x-forwarded-host',
+  'x-forwarded-port',
   'x-forwarded-proto',
+  'x-forwarded-server',
   'x-real-ip',
   'x-request-id',
   'x-scheme',
@@ -114,13 +124,12 @@ export default defineEventHandler(async (event: H3Event) => {
   // Perform the proxy request
   try {
     const requestTimeoutMs = parsePositiveInt(config.requestTimeoutMs, 15000)
-    const response = await proxyRequest(event, targetUrl, {
+    const response = await fetch(targetUrl, {
+      method,
       headers,
-      fetchOptions: {
-        ...(bodyText !== undefined ? { body: bodyText } : {}),
-        redirect: 'manual',
-        signal: createTimeoutSignal(requestTimeoutMs),
-      },
+      ...(bodyText !== undefined ? { body: bodyText } : {}),
+      redirect: 'manual',
+      signal: createTimeoutSignal(requestTimeoutMs),
     })
 
     console.log('Proxy request completed:', {
@@ -130,8 +139,8 @@ export default defineEventHandler(async (event: H3Event) => {
       durationMs: Date.now() - requestStartedAt,
     })
 
-    return response
-  } catch (error: any) {
+    return createProxyResponse(response)
+  } catch (error: unknown) {
     console.error('Proxy request failed:', {
       method,
       path: getRequestURL(event).pathname,
@@ -140,7 +149,7 @@ export default defineEventHandler(async (event: H3Event) => {
       body: bodyForLog,
       targetUrl,
       durationMs: Date.now() - requestStartedAt,
-      error,
+      error: formatErrorForLog(error),
     })
 
     throw createError({
@@ -169,8 +178,8 @@ function buildTargetUrl(event: H3Event, baseUrl: string): string {
  * Prepare headers for the proxied request
  * Removes Cloudflare/proxy headers and adds default headers
  */
-function prepareHeaders(event: H3Event): Record<string, string> {
-  const headers: Record<string, string> = {}
+function prepareHeaders(event: H3Event): Headers {
+  const headers = new Headers()
   const incomingUserAgent = getHeader(event, 'user-agent')
 
   // Copy headers from the original request
@@ -191,17 +200,59 @@ function prepareHeaders(event: H3Event): Record<string, string> {
 
     // Handle array values (convert to comma-separated)
     if (Array.isArray(value)) {
-      headers[key] = value.join(', ')
+      headers.set(key, value.join(', '))
     } else {
-      headers[key] = String(value)
+      headers.set(key, String(value))
     }
   }
 
   if (incomingUserAgent && incomingUserAgent.trim()) {
-    headers['user-agent'] = incomingUserAgent
+    headers.set('user-agent', incomingUserAgent)
+  }
+
+  headers.set('accept-encoding', 'identity')
+
+  return headers
+}
+
+function createProxyResponse(upstreamResponse: Response): Response {
+  return new Response(upstreamResponse.body, {
+    status: upstreamResponse.status,
+    statusText: upstreamResponse.statusText,
+    headers: sanitizeResponseHeaders(upstreamResponse.headers),
+  })
+}
+
+function sanitizeResponseHeaders(upstreamHeaders: Headers): Headers {
+  const headers = new Headers()
+  const connectionTokens = parseConnectionTokens(upstreamHeaders.get('connection'))
+
+  for (const [key, value] of upstreamHeaders.entries()) {
+    const lowerKey = key.toLowerCase()
+    if (HOP_BY_HOP_HEADERS.includes(lowerKey) || connectionTokens.has(lowerKey)) {
+      continue
+    }
+    if (lowerKey === 'content-length') {
+      continue
+    }
+    headers.set(key, value)
   }
 
   return headers
+}
+
+function parseConnectionTokens(connectionHeader: string | null): Set<string> {
+  const tokens = new Set<string>()
+  if (!connectionHeader) {
+    return tokens
+  }
+  for (const token of connectionHeader.split(',')) {
+    const normalized = token.trim().toLowerCase()
+    if (normalized) {
+      tokens.add(normalized)
+    }
+  }
+  return tokens
 }
 
 /**
@@ -299,4 +350,17 @@ function createTimeoutSignal(timeoutMs: number): AbortSignal {
   const controller = new AbortController()
   setTimeout(() => controller.abort(), timeoutMs)
   return controller.signal
+}
+
+function formatErrorForLog(error: unknown): Record<string, unknown> {
+  if (error instanceof Error) {
+    return {
+      name: error.name,
+      message: error.message,
+      stack: error.stack,
+    }
+  }
+  return {
+    value: error,
+  }
 }
