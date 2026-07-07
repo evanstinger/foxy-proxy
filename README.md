@@ -46,6 +46,11 @@ npm run dev
 | `NITRO_PROXY_API_KEY` | No | If set, requires `x-proxy-api-key` header |
 | `NITRO_REQUEST_TIMEOUT_MS` | No | Upstream request timeout (default: `15000`) |
 | `NITRO_MAX_BODY_BYTES` | No | Max accepted body size (default: `1048576`) |
+| `NITRO_ALLOWED_METHODS` | No | Comma-separated allowed methods. Empty default: `GET,POST,PUT,PATCH,DELETE` |
+| `NITRO_ALLOWED_PATHS` | No | Comma-separated allowed request paths. Empty allows all paths |
+| `NITRO_REQUIRE_HTTPS_TARGET` | No | Set `true` to reject non-HTTPS upstream targets |
+| `NITRO_LOG_REQUEST_BODIES` | No | Set `true` to include request body content in logs. Default avoids payment payload logging |
+| `NITRO_REDACTED_HEADERS` | No | Comma-separated headers to redact in logs. Empty keeps payment/auth-safe defaults |
 | `NITRO_PRESET` | No | Deployment preset (default: `node-server`) |
 
 ### Presets
@@ -94,6 +99,20 @@ The following headers are automatically stripped before forwarding:
 - Only application-level headers required for the upstream request are forwarded
 - Client/proxy lineage headers such as `x-forwarded-for`, `x-real-ip`, `forwarded`, `via`, and Cloudflare-specific IP headers are stripped
 - The upstream request is sent as a fresh server-to-server fetch from the Nitro host
+- Payment/auth headers such as `x-api-key`, `x-api-signature`, `x-api-nonce`, and `x-proxy-api-key` are redacted in logs by default
+- Request body content is not logged unless `NITRO_LOG_REQUEST_BODIES=true`
+
+### Payment Provider Hardening Example
+
+```bash
+NITRO_TARGET_BASE_URL=https://payment.tarspay.pro
+NITRO_PROXY_API_KEY=<secret>
+NITRO_ALLOWED_METHODS=POST
+NITRO_ALLOWED_PATHS=/api/pay/unifiedOrder,/api/payInInfo,/api/balanceInfo
+NITRO_REQUIRE_HTTPS_TARGET=true
+NITRO_LOG_REQUEST_BODIES=false
+NITRO_MAX_BODY_BYTES=65536
+```
 
 ## Health Check
 

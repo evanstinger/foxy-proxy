@@ -38,7 +38,7 @@ const HEADERS_TO_REMOVE = [
   'user-agent',
 ]
 
-const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
+const DEFAULT_ALLOWED_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
 const METHODS_WITH_BODY = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
 const HOP_BY_HOP_HEADERS = [
@@ -54,12 +54,24 @@ const HOP_BY_HOP_HEADERS = [
   'host',
 ]
 
+const DEFAULT_REDACTED_HEADERS = [
+  'authorization',
+  'cookie',
+  'set-cookie',
+  'x-api-key',
+  'x-api-signature',
+  'x-api-nonce',
+  'x-proxy-api-key',
+]
+
 export default defineEventHandler(async (event: H3Event) => {
   const config = useRuntimeConfig()
   const method = event.method?.toUpperCase() || ''
   const requestStartedAt = Date.now()
+  const requestUrl = getRequestURL(event)
+  const allowedMethods = parseCsvSet(config.allowedMethods, DEFAULT_ALLOWED_METHODS, value => value.toUpperCase())
 
-  if (!ALLOWED_METHODS.has(method)) {
+  if (!allowedMethods.has(method)) {
     throw createError({
       statusCode: 405,
       statusMessage: 'Method Not Allowed',
@@ -68,7 +80,7 @@ export default defineEventHandler(async (event: H3Event) => {
   }
 
   // Validate target base URL is configured
-  const targetBaseUrl = config.targetBaseUrl
+  const targetBaseUrl = String(config.targetBaseUrl || '')
   if (!targetBaseUrl) {
     throw createError({
       statusCode: 500,
@@ -76,7 +88,16 @@ export default defineEventHandler(async (event: H3Event) => {
       message: 'NITRO_TARGET_BASE_URL environment variable is not set',
     })
   }
-  validateTargetBaseUrl(targetBaseUrl)
+  validateTargetBaseUrl(targetBaseUrl, isTruthy(config.requireHttpsTarget))
+
+  const allowedPaths = parseCsvSet(config.allowedPaths)
+  if (allowedPaths.size > 0 && !allowedPaths.has(requestUrl.pathname)) {
+    throw createError({
+      statusCode: 403,
+      statusMessage: 'Forbidden',
+      message: 'Request path is not allowed by proxy policy',
+    })
+  }
 
   const maxBodyBytes = parsePositiveInt(config.maxBodyBytes, 1048576)
   const contentLength = parsePositiveInt(getHeader(event, 'content-length'), 0)
@@ -89,7 +110,7 @@ export default defineEventHandler(async (event: H3Event) => {
   }
 
   // Validate proxy API key if configured
-  const proxyApiKey = config.proxyApiKey
+  const proxyApiKey = String(config.proxyApiKey || '')
   if (proxyApiKey) {
     const providedKey = getHeader(event, 'x-proxy-api-key') || ''
     if (!safeEqual(providedKey, proxyApiKey)) {
@@ -101,13 +122,22 @@ export default defineEventHandler(async (event: H3Event) => {
     }
   }
 
-  // Build the target URL
-  const targetUrl = buildTargetUrl(event, targetBaseUrl)
-  const incomingHeaders = normalizeHeadersForLog(getRequestHeaders(event))
   const query = getQuery(event)
   const bodyText = await readRequestBodyText(event, method)
-  const bodyForLog = formatBodyForLog(bodyText)
-  const requestUrl = getRequestURL(event)
+  const bodySizeBytes = bodyText ? new TextEncoder().encode(bodyText).length : 0
+  if (bodySizeBytes > maxBodyBytes) {
+    throw createError({
+      statusCode: 413,
+      statusMessage: 'Payload Too Large',
+      message: 'Request body exceeds configured limit',
+    })
+  }
+
+  // Build the target URL
+  const targetUrl = buildTargetUrl(event, targetBaseUrl)
+  const redactedHeaders = parseCsvSet(config.redactedHeaders, DEFAULT_REDACTED_HEADERS, value => value.toLowerCase())
+  const incomingHeaders = normalizeHeadersForLog(getRequestHeaders(event), redactedHeaders)
+  const bodyForLog = formatBodyForLog(bodyText, isTruthy(config.logRequestBodies))
 
   console.log('Proxy request received:', {
     method,
@@ -143,7 +173,7 @@ export default defineEventHandler(async (event: H3Event) => {
   } catch (error: unknown) {
     console.error('Proxy request failed:', {
       method,
-      path: getRequestURL(event).pathname,
+      path: requestUrl.pathname,
       query,
       headers: incomingHeaders,
       body: bodyForLog,
@@ -265,10 +295,15 @@ function getRequestPath(event: H3Event): string {
 
 function normalizeHeadersForLog(
   headers: Record<string, string | string[] | undefined>,
+  redactedHeaders: Set<string>,
 ): Record<string, string | string[]> {
   const normalized: Record<string, string | string[]> = {}
   for (const [key, value] of Object.entries(headers)) {
     if (value === undefined) {
+      continue
+    }
+    if (redactedHeaders.has(key.toLowerCase())) {
+      normalized[key] = '[REDACTED]'
       continue
     }
     normalized[key] = Array.isArray(value) ? value.map(v => String(v)) : String(value)
@@ -287,7 +322,7 @@ async function readRequestBodyText(event: H3Event, method: string): Promise<stri
   return String(rawBody)
 }
 
-function formatBodyForLog(bodyText: string | undefined): {
+function formatBodyForLog(bodyText: string | undefined, includeContent: boolean): {
   sizeBytes: number
   content: string | null
 } {
@@ -299,7 +334,7 @@ function formatBodyForLog(bodyText: string | undefined): {
   }
   return {
     sizeBytes: new TextEncoder().encode(bodyText).length,
-    content: bodyText,
+    content: includeContent ? bodyText : null,
   }
 }
 
@@ -322,7 +357,7 @@ function parsePositiveInt(value: unknown, fallback: number): number {
   return Math.floor(parsed)
 }
 
-function validateTargetBaseUrl(baseUrl: string): void {
+function validateTargetBaseUrl(baseUrl: string, requireHttps: boolean): void {
   let parsed: URL
   try {
     parsed = new URL(baseUrl)
@@ -341,6 +376,37 @@ function validateTargetBaseUrl(baseUrl: string): void {
       message: 'NITRO_TARGET_BASE_URL must use http or https',
     })
   }
+
+  if (requireHttps && parsed.protocol !== 'https:') {
+    throw createError({
+      statusCode: 500,
+      statusMessage: 'Target base URL not configured',
+      message: 'NITRO_TARGET_BASE_URL must use https when NITRO_REQUIRE_HTTPS_TARGET is enabled',
+    })
+  }
+}
+
+function parseCsvSet(
+  value: unknown,
+  fallback: string[] = [],
+  normalize: (value: string) => string = value => value,
+): Set<string> {
+  const raw = typeof value === 'string' ? value : ''
+  const values = raw.trim() ? raw.split(',') : fallback
+  return new Set(values.map(value => normalize(value.trim())).filter(Boolean))
+}
+
+function isTruthy(value: unknown): boolean {
+  if (typeof value === 'boolean') {
+    return value
+  }
+  if (typeof value === 'number') {
+    return value === 1
+  }
+  if (typeof value !== 'string') {
+    return false
+  }
+  return ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase())
 }
 
 function createTimeoutSignal(timeoutMs: number): AbortSignal {
