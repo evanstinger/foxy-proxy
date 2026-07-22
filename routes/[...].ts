@@ -61,6 +61,10 @@ const DEFAULT_REDACTED_HEADERS = [
   'x-api-key',
   'x-api-signature',
   'x-api-nonce',
+  'ok-access-key',
+  'ok-access-passphrase',
+  'ok-access-sign',
+  'ok-access-timestamp',
   'x-proxy-api-key',
 ]
 
